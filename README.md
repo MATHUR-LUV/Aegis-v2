@@ -3,8 +3,7 @@
 > *"An AI Site Reliability Engineer that detects, diagnoses, and fixes production
 > incidents autonomously — with a Human-in-the-Loop safety gate."*
 
-**Authors:** Luv Mathur (2022UCP1176) · Nikhil Soni (2022UCP1720)
-**Supervisor:** Dr. Girdhari Singh · MNIT Jaipur, Dec 2025
+
 
 ---
 
