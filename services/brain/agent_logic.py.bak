@@ -1,0 +1,313 @@
+import asyncio
+import json
+import os
+import re
+import httpx
+from typing import Optional
+
+import db_manager
+import rag_manager as rag_mod
+from models import Incident, LLMAction
+
+OLLAMA_HOST  = os.getenv("OLLAMA_HOST",  "http://ollama:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "8"))
+
+# ── Tool Classification ────────────────────────────────────────────────────
+
+SAFE_TOOLS = {
+    "fetch_logs",
+    "examine_system_metrics",
+    "analyze_error_logs",
+    "checkDatabaseHealth",
+    "run_sql_query",
+}
+
+DANGEROUS_TOOLS = {
+    "restart_service",
+    "scale_replicas",
+    "rollback_deployment",
+}
+
+ALL_TOOLS_DOC = """
+SAFE TOOLS (execute immediately, no approval needed):
+  fetch_logs(service: str, time_range: str)
+      → Retrieves recent log lines for the named service.
+  examine_system_metrics(service: str)
+      → Returns CPU %, RAM %, latency_ms, error_rate for the service.
+  analyze_error_logs(service: str)
+      → Runs pattern matching on error logs; returns top error patterns.
+  checkDatabaseHealth()
+      → Checks PostgreSQL connectivity and returns connection count.
+  run_sql_query(query: str)
+      → Executes a READ-ONLY SQL query. SELECT statements only.
+
+DANGEROUS TOOLS (require human approval in the dashboard):
+  restart_service(service_name: str)
+      → Gracefully restarts the named microservice.
+  scale_replicas(service: str, count: int)
+      → Changes the replica count for the named service.
+  rollback_deployment(deployment_id: str)
+      → Rolls back the service to the last stable version.
+
+TERMINAL TOOL:
+  resolve_incident(incident_id: str, summary: str)
+      → Closes the incident. Use ONLY when metrics confirm the issue is fixed.
+"""
+
+SYSTEM_PROMPT = f"""You are AEGIS, an autonomous AI Site Reliability Engineer.
+Your mission: diagnose the current production incident and fix it step by step.
+
+RULES:
+1. Always investigate (read logs/metrics) BEFORE taking any destructive action.
+2. Prefer the least invasive fix. restart_service before scale_replicas.
+3. NEVER delete data or run non-SELECT SQL.
+4. You may call at most one tool per turn.
+5. When metrics confirm recovery, call resolve_incident.
+
+{ALL_TOOLS_DOC}
+
+RESPONSE FORMAT — You MUST reply with ONLY valid JSON, no markdown, no extra text:
+{{
+  "thought": "<your internal reasoning>",
+  "action": "<tool_name>",
+  "args": {{"param": "value"}},
+  "is_resolved": false
+}}
+
+If the incident is resolved, set is_resolved to true and action to "resolve_incident".
+"""
+
+# ── Global state for async coordination ───────────────────────────────────
+# These dicts are written by Kafka consumer / FastAPI endpoints
+# and read by the agent loop running in the same event loop.
+
+_pending_approvals: dict[int, asyncio.Future] = {}    # approval_id → Future("approved"|"rejected")
+_pending_results:   dict[str, asyncio.Future] = {}    # incident_id → Future(result_dict)
+
+# Kafka producer (set from kafka_consumer.py after startup)
+kafka_producer = None
+
+
+# ── Ollama interface ───────────────────────────────────────────────────────
+
+async def _call_ollama(messages: list) -> str:
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.05, "num_predict": 512},
+    }
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        resp = await client.post(f"{OLLAMA_HOST}/api/chat", json=payload)
+        resp.raise_for_status()
+        return resp.json()["message"]["content"]
+
+
+def _parse_llm_response(raw: str) -> LLMAction:
+    """Robustly parse LLM JSON; fall back to a safe default."""
+    try:
+        data = json.loads(raw)
+        return LLMAction(**data)
+    except Exception:
+        # Try to extract JSON block if the model leaked text around it
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group())
+                return LLMAction(**data)
+            except Exception:
+                pass
+    # Safe fallback
+    return LLMAction(
+        thought="Could not parse LLM response; defaulting to collecting metrics.",
+        action="examine_system_metrics",
+        args={"service": "telemetry-service"},
+    )
+
+
+def _build_prompt(incident: Incident, history: list, rag_context: str) -> list:
+    history_text = ""
+    if history:
+        lines = []
+        for h in history:
+            result_str = json.dumps(h.get("result") or {})[:300]
+            rejected = " [REJECTED BY HUMAN]" if h.get("rejected") else ""
+            lines.append(
+                f"  Attempt {h['attempt_number']}: {h['tool_name']}({json.dumps(h.get('tool_args',{}))}) "
+                f"→ {result_str}{rejected}"
+            )
+        history_text = "ACTIONS TAKEN SO FAR:\n" + "\n".join(lines)
+    else:
+        history_text = "ACTIONS TAKEN SO FAR: None yet."
+
+    user_content = f"""
+INCIDENT ID: {incident.incident_id}
+SERVICE: {incident.service}
+SEVERITY: {incident.severity}
+DESCRIPTION: {incident.description}
+METRICS AT DETECTION: {json.dumps(incident.metrics)}
+
+RELEVANT CONTEXT FROM KNOWLEDGE BASE:
+{rag_context}
+
+{history_text}
+
+Decide your next action.
+""".strip()
+
+    return [
+        {"role": "system",  "content": SYSTEM_PROMPT},
+        {"role": "user",    "content": user_content},
+    ]
+
+
+# ── Approval coordination ──────────────────────────────────────────────────
+
+async def _wait_for_approval(approval_id: int, timeout: float = 300.0) -> str:
+    loop = asyncio.get_event_loop()
+    fut: asyncio.Future = loop.create_future()
+    _pending_approvals[approval_id] = fut
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+    except asyncio.TimeoutError:
+        return "timeout"
+    finally:
+        _pending_approvals.pop(approval_id, None)
+
+
+def notify_approval(approval_id: int, decision: str) -> bool:
+    """Called by FastAPI endpoint when dashboard approves/rejects."""
+    fut = _pending_approvals.get(approval_id)
+    if fut and not fut.done():
+        fut.set_result(decision)
+        return True
+    return False
+
+
+# ── Result coordination ────────────────────────────────────────────────────
+
+async def _wait_for_result(incident_id: str, timeout: float = 120.0) -> dict:
+    loop = asyncio.get_event_loop()
+    fut: asyncio.Future = loop.create_future()
+    _pending_results[incident_id] = fut
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+    except asyncio.TimeoutError:
+        return {"success": False, "result": "Timeout waiting for action gateway response."}
+    finally:
+        _pending_results.pop(incident_id, None)
+
+
+def notify_result(incident_id: str, result: dict) -> bool:
+    """Called by Kafka result consumer when action gateway responds."""
+    fut = _pending_results.get(incident_id)
+    if fut and not fut.done():
+        fut.set_result(result)
+        return True
+    return False
+
+
+# ── Main Agent Loop ────────────────────────────────────────────────────────
+
+async def run_agent_loop(incident_data: dict):
+    incident = Incident(**incident_data)
+    print(f"\n[AEGIS] 🚨 Starting agent loop for incident: {incident.incident_id}")
+
+    await db_manager.create_incident(
+        incident.incident_id, incident.description,
+        incident.service, incident.severity
+    )
+
+    history: list[dict] = []
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        print(f"[AEGIS] ── Attempt {attempt}/{MAX_ATTEMPTS} for {incident.incident_id}")
+
+        # 1. RAG retrieval
+        rag_context = await rag_mod.rag_manager.search(incident.description)
+
+        # 2. Build prompt and call LLM
+        messages = _build_prompt(incident, history, rag_context)
+        try:
+            raw_response = await _call_ollama(messages)
+        except Exception as e:
+            print(f"[AEGIS] ❌ LLM call failed: {e}")
+            await asyncio.sleep(10)
+            continue
+
+        action = _parse_llm_response(raw_response)
+        print(f"[AEGIS] 💭 Thought: {action.thought[:120]}...")
+        print(f"[AEGIS] 🔧 Action:  {action.action}({action.args})")
+
+        # 3. Store attempt in DB
+        record_id = await db_manager.add_history_record(
+            incident.incident_id, attempt,
+            action.action, action.args, action.thought
+        )
+
+        history_entry = {
+            "attempt_number": attempt,
+            "tool_name": action.action,
+            "tool_args": action.args,
+            "thought": action.thought,
+            "result": None,
+            "status": "PENDING",
+        }
+
+        # 4. Check if resolved
+        if action.action == "resolve_incident" or action.is_resolved:
+            summary = action.args.get("summary", "Incident resolved by AEGIS.")
+            await db_manager.resolve_incident(incident.incident_id, summary)
+            await rag_mod.rag_manager.store_learned_knowledge(
+                incident.description, summary, history
+            )
+            print(f"[AEGIS] ✅ Incident {incident.incident_id} RESOLVED.")
+            return
+
+        # 5. Safety gate — dangerous tool needs human approval
+        tool_requires_approval = action.action in DANGEROUS_TOOLS
+        if tool_requires_approval:
+            approval_id = await db_manager.create_approval(
+                record_id, incident.incident_id,
+                action.action, action.args, action.thought
+            )
+            print(f"[AEGIS] ⚠️  Dangerous tool '{action.action}' — waiting for human approval (ID={approval_id})...")
+
+            decision = await _wait_for_approval(approval_id)
+            print(f"[AEGIS] 👤 Human decision: {decision}")
+
+            if decision in ("rejected", "timeout"):
+                await db_manager.update_approval_status(approval_id, "REJECTED")
+                history_entry["rejected"] = True
+                history.append(history_entry)
+                continue
+
+            await db_manager.update_approval_status(approval_id, "APPROVED")
+
+        # 6. Dispatch to Action Gateway via Kafka
+        action_msg = {
+            "record_id": str(record_id),
+            "incident_id": incident.incident_id,
+            "tool_name": action.action,
+            "tool_args": action.args,
+        }
+        await kafka_producer.send_action(action_msg)
+
+        # 7. Wait for result from Action Gateway
+        result = await _wait_for_result(incident.incident_id)
+        print(f"[AEGIS] 📥 Result: success={result.get('success')} → {str(result.get('result',''))[:150]}")
+
+        # 8. Persist result and update history
+        await db_manager.update_record_result(record_id, result, result.get("success", False))
+        history_entry["result"] = result
+        history_entry["status"] = "EXECUTED" if result.get("success") else "FAILED"
+        history.append(history_entry)
+
+        # Small pause to avoid hammering Ollama
+        await asyncio.sleep(2)
+
+    # Exhausted all attempts
+    print(f"[AEGIS] ❌ Max attempts reached for {incident.incident_id}.")
+    await db_manager.fail_incident(incident.incident_id)

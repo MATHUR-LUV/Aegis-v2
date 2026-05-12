@@ -1,0 +1,81 @@
+AEGIS Knowledge Base - Common Incident Runbooks
+================================================
+
+RUNBOOK: High Latency in Application Service
+---------------------------------------------
+Symptoms: Response time > 500ms, CPU normal, no errors in logs.
+Diagnosis steps:
+1. Run examine_system_metrics to check RAM and CPU.
+2. Run fetch_logs for the last 10 minutes to look for slow query warnings.
+3. Run run_sql_query to check pg_stat_activity for long-running queries.
+Root Causes:
+- Database connection pool exhausted (fix: scale_replicas or tune pool size)
+- Slow SQL query due to missing index (fix: investigate with run_sql_query)
+- Memory pressure causing GC pauses (fix: restart_service as short-term fix)
+Resolution: Restart service if memory leak confirmed. Scale replicas if load spike.
+
+RUNBOOK: Database Connection Errors
+-------------------------------------
+Symptoms: 500 errors in app logs, messages like "connection refused" or "too many connections".
+Diagnosis steps:
+1. Run checkDatabaseHealth to verify DB is reachable.
+2. Run run_sql_query: SELECT count(*) FROM pg_stat_activity;
+3. Run fetch_logs for error patterns.
+Root Causes:
+- Max connections exceeded (default PostgreSQL limit is 100).
+- Network partition between app and DB.
+- DB process crashed.
+Resolution: If connection count is at limit, restart_service for the app tier to reset pools.
+
+RUNBOOK: Service Crash / Restart Loop
+---------------------------------------
+Symptoms: Service returns 503, monitor sees high error rate.
+Diagnosis steps:
+1. fetch_logs to find crash cause (OOMKilled, segfault, unhandled exception).
+2. examine_system_metrics to check RAM.
+Root Causes:
+- Out-of-memory kill (fix: scale_replicas to spread load, or increase limits).
+- Bug introduced by recent deployment (fix: rollback_deployment).
+Resolution: rollback_deployment if crash started after a new release. Otherwise restart_service.
+
+RUNBOOK: High Error Rate (5xx)
+--------------------------------
+Symptoms: Error rate > 10%, users reporting failures.
+Diagnosis steps:
+1. fetch_logs and analyze_error_logs to identify error type.
+2. examine_system_metrics to rule out resource exhaustion.
+3. run_sql_query to check for DB-level issues.
+Root Causes:
+- Bad deployment (fix: rollback_deployment).
+- Downstream dependency failure (fix: investigate dependency, scale_replicas as buffer).
+- Config error (fix: rollback_deployment).
+
+RUNBOOK: Memory Leak
+----------------------
+Symptoms: RAM usage creeping up over hours, eventually service crashes.
+Diagnosis steps:
+1. examine_system_metrics - look for RAM > 85% and growing.
+2. fetch_logs - look for "out of memory" or repeated GC warnings.
+Resolution: restart_service to clear memory short-term. Escalate to engineering for code fix.
+
+INCIDENT HISTORY: Payment Gateway Timeout (2024-11-15)
+-------------------------------------------------------
+Incident: Checkout service latency spiked to 2000ms. All payments timing out.
+Root Cause: Database replica was 45 seconds behind master. Read queries routed to replica saw stale data and locked rows.
+Fix Applied: restart_service("checkout-service") cleared the connection pool. 
+Long term: Added replication lag alert threshold.
+Resolution Time: 12 minutes.
+
+INCIDENT HISTORY: Redis Cache Failure (2024-10-22)
+----------------------------------------------------
+Incident: Cache miss rate 100%, all requests hitting database. DB CPU at 95%.
+Root Cause: Redis ran out of memory and started evicting all keys silently.
+Fix Applied: scale_replicas("telemetry-service", 3) spread load. Redis was restarted separately.
+Resolution Time: 8 minutes.
+
+INCIDENT HISTORY: Bad Deployment Rollback (2024-09-30)
+--------------------------------------------------------
+Incident: Error rate jumped from 0.1% to 35% immediately after deployment v2.4.1.
+Root Cause: New database migration caused column type mismatch.
+Fix Applied: rollback_deployment("deploy-v2.4.1") reverted to v2.4.0 immediately.
+Resolution Time: 3 minutes.

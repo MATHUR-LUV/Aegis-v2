@@ -1,0 +1,32 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Java / Maven
+target/
+*.class
+*.jar
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Docker volumes (local)
+postgres_data/
+qdrant_data/
+ollama_data/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+logs/

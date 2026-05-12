@@ -1,0 +1,427 @@
+"""
+AEGIS SRE Dashboard
+────────────────────
+• Live incident feed
+• Remediation timeline per incident
+• Human-in-the-Loop approval gate for dangerous actions
+• System health charts (CPU / RAM / Latency)
+• Manual incident injection for demos
+"""
+
+import os
+import time
+from datetime import datetime
+
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+
+# ── Config ─────────────────────────────────────────────────────────────────
+
+BRAIN_URL    = os.getenv("BRAIN_API_URL",        "http://brain:8000")
+TELEMETRY    = os.getenv("TELEMETRY_SERVICE_URL", "http://telemetry-service:8081")
+REFRESH_SEC  = 5
+
+st.set_page_config(
+    page_title="AEGIS SRE Dashboard",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── CSS ────────────────────────────────────────────────────────────────────
+
+st.markdown("""
+<style>
+    .metric-card { background:#1e1e2e; border-radius:10px; padding:16px; margin:4px 0; }
+    .status-resolved { color:#a6e3a1; font-weight:bold; }
+    .status-in_progress { color:#f9e2af; font-weight:bold; }
+    .status-failed { color:#f38ba8; font-weight:bold; }
+    .status-open { color:#89b4fa; font-weight:bold; }
+    .approval-box { background:#2a1a0e; border:2px solid #f9e2af;
+                    border-radius:10px; padding:16px; margin:8px 0; }
+    .thought-box  { background:#1a1a2e; border-left:4px solid #89b4fa;
+                    padding:10px; margin:4px 0; border-radius:4px;
+                    font-style:italic; font-size:0.88em; }
+    .tool-chip    { display:inline-block; background:#313244; border-radius:20px;
+                    padding:2px 12px; margin:2px; font-size:0.82em; }
+    .stButton>button { border-radius:8px; font-weight:600; }
+    div[data-testid="stSidebarContent"] { background:#181825; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def api(path: str, method="GET", json=None, timeout=4):
+    try:
+        if method == "POST":
+            r = requests.post(f"{BRAIN_URL}{path}", json=json, timeout=timeout)
+        else:
+            r = requests.get(f"{BRAIN_URL}{path}", timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return None
+
+
+def telemetry(path: str, method="GET", params=None, timeout=4):
+    try:
+        r = requests.request(method, f"{TELEMETRY}{path}", params=params, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return None
+
+
+def status_badge(s: str) -> str:
+    cls = f"status-{s.lower()}"
+    icons = {"RESOLVED": "✅", "IN_PROGRESS": "⚙️", "FAILED": "❌", "OPEN": "🔵"}
+    icon = icons.get(s.upper(), "❔")
+    return f'<span class="{cls}">{icon} {s}</span>'
+
+
+def fmt_ts(ts) -> str:
+    if not ts:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return dt.strftime("%H:%M:%S")
+    except Exception:
+        return str(ts)[:19]
+
+
+# ── Sidebar ────────────────────────────────────────────────────────────────
+
+with st.sidebar:
+    st.image("https://img.icons8.com/color/96/shield.png", width=72)
+    st.title("AEGIS")
+    st.caption("Autonomous AI Incident Resolution System")
+    st.divider()
+
+    # Brain connectivity check
+    health = api("/health")
+    if health:
+        st.success("🟢 Brain: Online")
+    else:
+        st.error("🔴 Brain: Offline")
+
+    tel_health = telemetry("/actuator/health")
+    if tel_health and tel_health.get("status") == "UP":
+        st.success("🟢 Telemetry: Healthy")
+    else:
+        st.warning("🟡 Telemetry: Degraded / Down")
+
+    st.divider()
+
+    # ── Manual Incident Injection ──────────────────────────────────────────
+    st.subheader("🧪 Inject Demo Incident")
+
+    preset = st.selectbox("Quick Presets", [
+        "Custom",
+        "High Latency → Payment Service",
+        "Database Connection Exhaustion",
+        "OOM Crash → Checkout Service",
+        "Bad Deployment → Error Rate Spike",
+    ])
+
+    presets = {
+        "High Latency → Payment Service": {
+            "desc": "Payment service p99 latency spiked to 3200ms. Checkout completions falling. Suspected slow DB query or connection pool exhaustion.",
+            "svc": "payment-service", "sev": "HIGH"
+        },
+        "Database Connection Exhaustion": {
+            "desc": "Application logs show 'too many connections' errors. PostgreSQL connection count near max_connections limit. All services affected.",
+            "svc": "postgres", "sev": "CRITICAL"
+        },
+        "OOM Crash → Checkout Service": {
+            "desc": "Checkout service restarting in a loop. Logs show OOMKilled. RAM usage was at 95% before crash. Memory leak suspected.",
+            "svc": "checkout-service", "sev": "HIGH"
+        },
+        "Bad Deployment → Error Rate Spike": {
+            "desc": "Error rate jumped from 0.5% to 38% immediately after deployment v3.1.2. NullPointerException at OrderController.java:87.",
+            "svc": "order-service", "sev": "HIGH"
+        },
+    }
+
+    if preset != "Custom" and preset in presets:
+        p = presets[preset]
+        inj_desc = p["desc"]
+        inj_svc  = p["svc"]
+        inj_sev  = p["sev"]
+    else:
+        inj_desc = st.text_area("Description", height=80,
+            value="Service experiencing high error rate and latency.")
+        inj_svc  = st.text_input("Service", value="telemetry-service")
+        inj_sev  = st.selectbox("Severity", ["HIGH", "CRITICAL", "MEDIUM"])
+
+    if st.button("🚨 Fire Incident", use_container_width=True):
+        payload = {
+            "incident_id": f"manual-{int(time.time())}",
+            "description": inj_desc,
+            "service":     inj_svc,
+            "severity":    inj_sev,
+            "metrics":     {},
+        }
+        result = api("/incidents/inject", method="POST", json=payload)
+        if result:
+            st.success(f"Incident fired! ID: {payload['incident_id']}")
+        else:
+            st.error("Failed to inject incident — is the Brain online?")
+
+    st.divider()
+
+    # ── Failure Simulation ─────────────────────────────────────────────────
+    st.subheader("💥 Simulate Failure")
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Enable Failure", use_container_width=True):
+            telemetry("/admin/simulate-failure", method="POST",
+                      params={"enable": "true", "latencyMs": 2500})
+            st.warning("Failure mode ON")
+    with col2:
+        if st.button("Heal Service", use_container_width=True):
+            telemetry("/admin/simulate-failure", method="POST",
+                      params={"enable": "false"})
+            st.success("Healed!")
+
+    st.divider()
+    auto_refresh = st.toggle("Auto-refresh (5s)", value=True)
+
+
+# ── Main Layout ────────────────────────────────────────────────────────────
+
+st.title("🛡️ AEGIS — SRE Operations Dashboard")
+
+tab_incidents, tab_approvals, tab_metrics = st.tabs([
+    "🚨 Incidents & Timeline",
+    "⚠️  Human Approval Gate",
+    "📈 System Metrics",
+])
+
+
+# ════════════════════════════════════════════════════════════════════════
+# TAB 1 — Incidents & Remediation Timeline
+# ════════════════════════════════════════════════════════════════════════
+
+with tab_incidents:
+    incidents = api("/incidents") or []
+
+    if not incidents:
+        st.info("No incidents yet. Use the sidebar to inject one or enable the Monitor service.")
+    else:
+        # Summary KPIs
+        k1, k2, k3, k4 = st.columns(4)
+        total       = len(incidents)
+        resolved    = sum(1 for i in incidents if i["status"] == "RESOLVED")
+        in_progress = sum(1 for i in incidents if i["status"] == "IN_PROGRESS")
+        failed      = sum(1 for i in incidents if i["status"] == "FAILED")
+
+        k1.metric("Total Incidents",  total)
+        k2.metric("✅ Resolved",       resolved)
+        k3.metric("⚙️  In Progress",   in_progress)
+        k4.metric("❌ Failed",          failed)
+
+        st.divider()
+
+        for inc in incidents:
+            with st.expander(
+                f"{status_badge(inc['status'])} · {inc['id']} · {inc['service']} · {fmt_ts(inc['created_at'])}",
+                expanded=(inc["status"] == "IN_PROGRESS")
+            ):
+                col_a, col_b = st.columns([3, 1])
+                with col_a:
+                    st.markdown(f"**Description:** {inc['description']}")
+                    if inc.get("summary"):
+                        st.success(f"**Resolution:** {inc['summary']}")
+                with col_b:
+                    st.markdown(status_badge(inc["status"]), unsafe_allow_html=True)
+                    st.caption(f"Started: {fmt_ts(inc['created_at'])}")
+                    if inc.get("resolved_at"):
+                        st.caption(f"Resolved: {fmt_ts(inc['resolved_at'])}")
+
+                # Remediation Timeline
+                history = api(f"/incidents/{inc['id']}/history") or []
+                if history:
+                    st.markdown("**🔧 Remediation Timeline**")
+
+                    # Build Gantt-style timeline with Plotly
+                    fig = go.Figure()
+                    colors = {
+                        "EXECUTED": "#a6e3a1",
+                        "FAILED":   "#f38ba8",
+                        "PENDING":  "#f9e2af",
+                    }
+                    for h in history:
+                        status_color = colors.get(h.get("status", "PENDING"), "#89b4fa")
+                        fig.add_trace(go.Bar(
+                            x=[1],
+                            y=[f"#{h['attempt_number']} {h['tool_name']}"],
+                            orientation="h",
+                            marker_color=status_color,
+                            name=h.get("status", "?"),
+                            showlegend=False,
+                            hovertemplate=(
+                                f"<b>{h['tool_name']}</b><br>"
+                                f"Args: {h.get('tool_args', {})}<br>"
+                                f"Status: {h.get('status','?')}<extra></extra>"
+                            )
+                        ))
+
+                    fig.update_layout(
+                        height=max(120, 50 * len(history)),
+                        margin=dict(l=0, r=0, t=10, b=10),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                        font_color="#cdd6f4",
+                        barmode="stack",
+                        xaxis=dict(showticklabels=False, showgrid=False),
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
+                    # Detail cards per step
+                    for h in history:
+                        icon = {"EXECUTED": "✅", "FAILED": "❌", "PENDING": "⏳"}.get(h.get("status"), "❔")
+                        with st.container():
+                            st.markdown(
+                                f'<div class="thought-box">'
+                                f'<b>{icon} Attempt #{h["attempt_number"]} — '
+                                f'<span class="tool-chip">{h["tool_name"]}</span></b><br>'
+                                f'💭 {h.get("thought","")}'
+                                f'</div>',
+                                unsafe_allow_html=True
+                            )
+                            if h.get("result"):
+                                with st.expander("View result payload"):
+                                    st.json(h["result"])
+
+
+# ════════════════════════════════════════════════════════════════════════
+# TAB 2 — Human Approval Gate
+# ════════════════════════════════════════════════════════════════════════
+
+with tab_approvals:
+    st.subheader("⚠️ Pending Dangerous Actions — Awaiting Your Approval")
+    st.caption("The AI has proposed a destructive action. Review the reasoning and decide.")
+
+    pending = api("/approvals/pending") or []
+
+    if not pending:
+        st.success("🟢 No pending approvals. AEGIS is either idle or using safe tools only.")
+    else:
+        for appr in pending:
+            st.markdown(
+                f'<div class="approval-box">'
+                f'<h4>🔔 Approval Required — ID #{appr["id"]}</h4>'
+                f'<b>Incident:</b> {appr["incident_id"]}<br>'
+                f'<b>Tool:</b> <span class="tool-chip">{appr["tool_name"]}</span><br>'
+                f'<b>Arguments:</b> <code>{appr["tool_args"]}</code><br>'
+                f'<b>Requested:</b> {fmt_ts(appr["created_at"])}'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+            st.markdown("**🤖 AI Reasoning:**")
+            st.info(appr.get("thought", "No reasoning provided."))
+
+            col_approve, col_reject = st.columns(2)
+            with col_approve:
+                if st.button(f"✅ APPROVE #{appr['id']}", key=f"approve_{appr['id']}",
+                             use_container_width=True, type="primary"):
+                    res = api(f"/approvals/{appr['id']}/decide",
+                              method="POST", json={"decision": "approved"})
+                    if res:
+                        st.success("Approved! AEGIS will now execute the action.")
+                        time.sleep(1)
+                        st.rerun()
+            with col_reject:
+                if st.button(f"❌ REJECT #{appr['id']}", key=f"reject_{appr['id']}",
+                             use_container_width=True):
+                    res = api(f"/approvals/{appr['id']}/decide",
+                              method="POST", json={"decision": "rejected"})
+                    if res:
+                        st.warning("Rejected. AEGIS will try a different approach.")
+                        time.sleep(1)
+                        st.rerun()
+            st.divider()
+
+
+# ════════════════════════════════════════════════════════════════════════
+# TAB 3 — System Metrics
+# ════════════════════════════════════════════════════════════════════════
+
+with tab_metrics:
+    st.subheader("📈 Telemetry Service — Live Metrics")
+
+    metrics_history = telemetry("/metrics/history", params={"limit": 40}) or []
+
+    if not metrics_history:
+        st.info("No metrics recorded yet. The telemetry service writes every 10 seconds.")
+    else:
+        df = pd.DataFrame(metrics_history)
+        df["recorded_at"] = pd.to_datetime(df["recorded_at"], utc=True, errors="coerce")
+        df = df.sort_values("recorded_at")
+
+        # Current snapshot
+        latest = df.iloc[-1]
+        c1, c2, c3, c4 = st.columns(4)
+        healthy = bool(latest.get("is_healthy", True))
+        c1.metric("Health",     "✅ Healthy" if healthy else "❌ Degraded")
+        c2.metric("CPU %",      f"{latest.get('cpu_pct', 0):.1f}%")
+        c3.metric("RAM %",      f"{latest.get('ram_pct', 0):.1f}%")
+        c4.metric("Latency",    f"{latest.get('latency_ms', 0):.0f} ms")
+
+        st.divider()
+
+        # CPU & RAM chart
+        fig1 = go.Figure()
+        fig1.add_trace(go.Scatter(
+            x=df["recorded_at"], y=df["cpu_pct"],
+            name="CPU %", line=dict(color="#89b4fa", width=2), fill="tozeroy",
+            fillcolor="rgba(137,180,250,0.15)"
+        ))
+        fig1.add_trace(go.Scatter(
+            x=df["recorded_at"], y=df["ram_pct"],
+            name="RAM %", line=dict(color="#cba6f7", width=2), fill="tozeroy",
+            fillcolor="rgba(203,166,247,0.15)"
+        ))
+        fig1.update_layout(
+            title="CPU & RAM Usage (%)", height=280,
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#cdd6f4", legend=dict(orientation="h"),
+            xaxis=dict(showgrid=False), yaxis=dict(range=[0, 110], showgrid=True,
+            gridcolor="rgba(255,255,255,0.05)")
+        )
+        st.plotly_chart(fig1, use_container_width=True)
+
+        # Latency & error rate chart
+        fig2 = go.Figure()
+        fig2.add_trace(go.Scatter(
+            x=df["recorded_at"], y=df["latency_ms"],
+            name="Latency (ms)", line=dict(color="#f9e2af", width=2),
+            yaxis="y"
+        ))
+        fig2.add_trace(go.Scatter(
+            x=df["recorded_at"], y=df["error_rate"] * 100,
+            name="Error Rate (%)", line=dict(color="#f38ba8", width=2, dash="dot"),
+            yaxis="y2"
+        ))
+        fig2.add_hline(y=500, line_dash="dash", line_color="#f38ba8",
+                       annotation_text="Latency threshold (500ms)")
+        fig2.update_layout(
+            title="Latency & Error Rate", height=280,
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font_color="#cdd6f4",
+            yaxis=dict(title="Latency ms", showgrid=True, gridcolor="rgba(255,255,255,0.05)"),
+            yaxis2=dict(title="Error Rate %", overlaying="y", side="right"),
+            legend=dict(orientation="h"),
+            xaxis=dict(showgrid=False),
+        )
+        st.plotly_chart(fig2, use_container_width=True)
+
+# ── Auto-refresh ───────────────────────────────────────────────────────────
+
+if auto_refresh:
+    time.sleep(REFRESH_SEC)
+    st.rerun()

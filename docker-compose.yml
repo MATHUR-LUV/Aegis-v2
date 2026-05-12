@@ -1,0 +1,198 @@
+services:
+  # ════════════════════════ INFRASTRUCTURE ════════════════════════
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    ports: ["2181:2181"]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    restart: unless-stopped
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    depends_on:
+      - zookeeper
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:29092"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic incidents.new      --replication-factor 1 --partitions 3 &&
+       kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic actions.pending    --replication-factor 1 --partitions 1 &&
+       kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic actions.approved   --replication-factor 1 --partitions 1 &&
+       kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic actions.results    --replication-factor 1 --partitions 3 &&
+       echo '✅ All Kafka topics created'"
+    restart: "no"
+
+  postgres:
+    image: postgres:15-alpine
+    hostname: postgres
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aegis} -d ${POSTGRES_DB:-aegis_prod}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.7.4
+    hostname: qdrant
+    ports: ["6333:6333", "6334:6334"]
+    volumes:
+      - qdrant_data:/qdrant/storage
+    # Qdrant minimal image has no curl — rely on start_period + restart policy
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    hostname: ollama
+    ports: ["11434:11434"]
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama: { condition: service_healthy }
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "ollama pull ${OLLAMA_MODEL:-llama3} && echo '✅ Model ready'"
+    restart: "no"
+
+  # ════════════════════════ APPLICATION SERVICES ════════════════════════
+  telemetry-service:
+    build:
+      context: ./services/telemetry-service
+      dockerfile: Dockerfile
+    hostname: telemetry-service
+    ports: ["8081:8081"]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-aegis_prod}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-aegis}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-aegis_secret}
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SERVER_PORT: 8081
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka:    { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8081/actuator/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 60s
+
+  action-gateway:
+    build:
+      context: ./services/action-gateway
+      dockerfile: Dockerfile
+    hostname: action-gateway
+    restart: unless-stopped
+    ports: ["8082:8082"]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-aegis_prod}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-aegis}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-aegis_secret}
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      TELEMETRY_SERVICE_URL: http://telemetry-service:8081
+      SERVER_PORT: 8082
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka:    { condition: service_healthy }
+
+  brain:
+    build:
+      context: ./services/brain
+      dockerfile: Dockerfile
+    hostname: brain
+    ports: ["8000:8000"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_secret}
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-8}
+      GATEWAY_URL: http://action-gateway:8082
+    depends_on:
+      kafka:    { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      qdrant:   { condition: service_started }
+    volumes:
+      - ./knowledge_base:/app/knowledge_base:ro
+
+  monitor-service:
+    build:
+      context: ./services/monitor-service
+      dockerfile: Dockerfile
+    hostname: monitor-service
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      TELEMETRY_SERVICE_URL: http://telemetry-service:8081
+      CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-10}
+      LATENCY_THRESHOLD_MS: ${LATENCY_THRESHOLD_MS:-500}
+    depends_on:
+      - kafka
+
+  dashboard:
+    build:
+      context: ./services/dashboard
+      dockerfile: Dockerfile
+    hostname: dashboard
+    ports: ["8501:8501"]
+    environment:
+      BRAIN_API_URL: http://brain:8000
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis_secret}
+      TELEMETRY_SERVICE_URL: http://telemetry-service:8081
+    depends_on:
+      - brain
+      - postgres
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  ollama_data:
